@@ -1,0 +1,75 @@
+name: Movie Word Mate v2.2 Windows Release
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - movie-word-mate-v22-video-subtitles
+    paths:
+      - "movie_word_mate_v22_setup.py"
+      - "requirements-v22.txt"
+      - "MovieWordMate-v22.iss"
+      - "tests/test_movie_word_mate_v22.py"
+      - ".github/workflows/movie-word-mate-v22-release.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12 x64
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          architecture: "x64"
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-v22.txt
+          python -m pip install pyinstaller
+
+      - name: Run subtitle, OCR and vocabulary tests
+        run: |
+          python -m unittest discover -s tests -p "test_movie_word_mate_v22.py" -v
+
+      - name: Install Tesseract OCR
+        run: |
+          choco install tesseract --yes --no-progress
+          $tesseractDir = Join-Path $env:ProgramFiles "Tesseract-OCR"
+          if (!(Test-Path (Join-Path $tesseractDir "tesseract.exe"))) {
+            throw "Tesseract executable not found at $tesseractDir"
+          }
+          if (!(Test-Path (Join-Path $tesseractDir "tessdata\eng.traineddata"))) {
+            throw "English Tesseract language data is missing."
+          }
+          & (Join-Path $tesseractDir "tesseract.exe") --list-langs
+
+      - name: Build standalone Windows EXE with bundled FFmpeg and OCR
+        shell: pwsh
+        run: |
+          $tesseractDir = Join-Path $env:ProgramFiles "Tesseract-OCR"
+          python -m PyInstaller --noconfirm --clean --onefile --windowed --collect-data langdetect --collect-all imageio_ffmpeg --collect-all pytesseract --collect-all PIL --add-data "$tesseractDir;tools/tesseract" --name MovieWordMate movie_word_mate_v22_setup.py
+
+      - name: Install Inno Setup
+        run: choco install innosetup --yes --no-progress
+
+      - name: Build Windows installer
+        shell: cmd
+        run: |
+          "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" MovieWordMate-v22.iss
+
+      - name: Upload EXE and installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: MovieWordMate-v2.2-Windows
+          path: |
+            dist/MovieWordMate.exe
+            release/MovieWordMate-Setup-v2.2.exe
+          if-no-files-found: error
+          retention-days: 30
