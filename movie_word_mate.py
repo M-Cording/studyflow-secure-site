@@ -233,6 +233,21 @@ def write_bilingual_srt(path: Path, cues: list[Cue], translations: list[str], in
     path.write_text("\n\n".join(blocks) + "\n", encoding="utf-8-sig")
 
 
+def is_english_subtitle(cues: list[Cue]) -> bool:
+    """Use language detection so French/Spanish/etc. words are not mislabelled as English."""
+    sample = " ".join(cue.text for cue in cues[:250])[:7000]
+    if len(sample.split()) < 12:
+        return True
+    try:
+        from langdetect import DetectorFactory, detect_langs
+        DetectorFactory.seed = 0
+        guesses = detect_langs(sample)
+        return bool(guesses and guesses[0].lang == "en" and guesses[0].prob >= 0.60)
+    except Exception:
+        # This check should never prevent the subtitle translation itself.
+        return True
+
+
 def extract_english_vocabulary(cues: list[Cue]) -> dict[str, tuple[str, str]]:
     """Collect unique English words and the first subtitle line where each appears."""
     found: dict[str, tuple[str, str]] = {}
@@ -444,46 +459,50 @@ class MovieWordMateApp:
 
             vocabulary_path = None
             vocabulary_found = vocabulary_added = vocabulary_failed = 0
+            vocabulary_message = ""
             if self.collect_words_snapshot:
-                words = extract_english_vocabulary(cues)
-                vocabulary_found = len(words)
-                vocabulary_path = vocabulary_file_path()
-                rows, known_words = load_vocabulary(vocabulary_path)
-                new_words = [(key, item) for key, item in words.items() if key not in known_words]
-                word_translator = GoogleTranslator(source="en", target="si")
-                vocabulary_failed = 0
-                for index, (key, (word, example)) in enumerate(new_words, start=1):
-                    meaning = ""
-                    for attempt in range(3):
-                        try:
-                            meaning = (word_translator.translate(word) or "").strip()
-                            if meaning:
-                                break
-                        except Exception:
-                            time.sleep(0.8 * (attempt + 1))
-                    if meaning:
-                        rows.append({
-                            "English Word": word,
-                            "Sinhala Meaning": meaning,
-                            "Example Sentence": example,
-                            "Subtitle File": original.name,
-                            "Saved On": time.strftime("%Y-%m-%d %H:%M:%S"),
-                        })
-                        known_words.add(key)
-                        vocabulary_added += 1
-                    else:
-                        vocabulary_failed += 1
-                    pct = 65 + int(index * 35 / max(1, len(new_words)))
-                    self.root.after(0, lambda p=pct, i=index, n=len(new_words): self._update_progress(
-                        p, f"Vocabulary වචන පරිවර්තනය… {i}/{n}"
-                    ))
-                    time.sleep(0.10)
-                save_vocabulary(vocabulary_path, rows)
+                if is_english_subtitle(cues):
+                    words = extract_english_vocabulary(cues)
+                    vocabulary_found = len(words)
+                    vocabulary_path = vocabulary_file_path()
+                    rows, known_words = load_vocabulary(vocabulary_path)
+                    new_words = [(key, item) for key, item in words.items() if key not in known_words]
+                    word_translator = GoogleTranslator(source="en", target="si")
+                    for index, (key, (word, example)) in enumerate(new_words, start=1):
+                        meaning = ""
+                        for attempt in range(3):
+                            try:
+                                meaning = (word_translator.translate(word) or "").strip()
+                                if meaning:
+                                    break
+                            except Exception:
+                                time.sleep(0.8 * (attempt + 1))
+                        if meaning:
+                            rows.append({
+                                "English Word": word,
+                                "Sinhala Meaning": meaning,
+                                "Example Sentence": example,
+                                "Subtitle File": original.name,
+                                "Saved On": time.strftime("%Y-%m-%d %H:%M:%S"),
+                            })
+                            known_words.add(key)
+                            vocabulary_added += 1
+                        else:
+                            vocabulary_failed += 1
+                        pct = 65 + int(index * 35 / max(1, len(new_words)))
+                        self.root.after(0, lambda p=pct, i=index, n=len(new_words): self._update_progress(
+                            p, f"Vocabulary වචන පරිවර්තනය… {i}/{n}"
+                        ))
+                        time.sleep(0.10)
+                    save_vocabulary(vocabulary_path, rows)
+                else:
+                    vocabulary_message = "මෙම subtitle එක English නොවන බව හඳුනාගත් නිසා English Vocabulary Auto Save මඟ හැරියා."
 
             self.vocabulary_path = vocabulary_path
             self.root.after(0, lambda: self._finished(
                 ass_path, srt_path, len(cues), len(failures),
-                vocabulary_path, vocabulary_found, vocabulary_added, vocabulary_failed
+                vocabulary_path, vocabulary_found, vocabulary_added, vocabulary_failed,
+                vocabulary_message
             ))
         except Exception as exc:
             self.root.after(0, lambda message=str(exc): self._failed(message))
@@ -494,7 +513,7 @@ class MovieWordMateApp:
 
     def _finished(self, ass_path: Path, srt_path: Path, total: int, failed: int,
                   vocabulary_path: Path | None, vocabulary_found: int,
-                  vocabulary_added: int, vocabulary_failed: int):
+                  vocabulary_added: int, vocabulary_failed: int, vocabulary_message: str):
         self.busy = False
         self._set_buttons(True)
         self.progress.configure(value=100)
@@ -510,6 +529,8 @@ class MovieWordMateApp:
                 f"  |  Translation errors: {vocabulary_failed}"
                 f"\nVocabulary List: {vocabulary_path}"
             )
+        elif vocabulary_message:
+            text += "\n" + vocabulary_message
         if failed:
             text += "\nSubtitle පරිවර්තනය අසාර්ථක වූ පේළි සඳහා _translation_check.txt ගොනුවක් ඇත."
         self.result_var.set(text)
