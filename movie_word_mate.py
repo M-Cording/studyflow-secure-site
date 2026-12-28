@@ -6,6 +6,7 @@ translates each unique cue to Sinhala, then writes styled ASS and compatible SRT
 """
 from __future__ import annotations
 
+import csv
 import html
 import os
 import re
@@ -20,6 +21,29 @@ from dataclasses import dataclass
 
 APP_NAME = "Movie Word Mate"
 SUPPORTED = {".srt", ".ass", ".ssa", ".vtt"}
+
+VOCAB_STOPWORDS = {
+    "the", "and", "for", "you", "are", "but", "not", "with", "this", "that",
+    "was", "were", "have", "has", "had", "his", "her", "she", "him", "they",
+    "them", "their", "there", "here", "from", "your", "what", "when", "where",
+    "who", "why", "how", "all", "any", "can", "could", "would", "should",
+    "will", "shall", "just", "than", "then", "now", "out", "about", "into",
+    "onto", "over", "under", "again", "once", "very", "more", "most", "some",
+    "such", "only", "own", "same", "each", "every", "both", "few", "many",
+    "much", "other", "another", "our", "ours", "its", "it's", "your", "you're",
+    "you've", "you'll", "you'd", "they're", "they've", "they'll", "they'd",
+    "we", "us", "we're", "we've", "we'll", "we'd", "i", "me", "my", "mine",
+    "i'm", "i've", "i'll", "i'd", "he", "he's", "he'd", "he'll", "it", "it'd",
+    "it'll", "a", "an", "as", "at", "by", "if", "in", "of", "on", "or", "so",
+    "to", "up", "be", "is", "am", "do", "does", "did", "been", "being",
+    "because", "while", "after", "before", "until", "though", "although",
+    "also", "too", "well", "off", "down", "get", "got", "go", "goes", "going",
+    "went", "come", "comes", "came", "make", "made", "take", "took", "see",
+    "saw", "know", "knew", "think", "thought", "say", "said", "tell", "told",
+    "one", "two", "three", "yeah", "yes", "no", "okay", "ok", "oh", "ah", "uh", "um"
+}
+ENGLISH_WORD_RE = re.compile(r"[A-Za-z]+(?:['’][A-Za-z]+)?")
+VOCAB_FIELDS = ["English Word", "Sinhala Meaning", "Example Sentence", "Subtitle File", "Saved On"]
 
 
 @dataclass
@@ -209,6 +233,55 @@ def write_bilingual_srt(path: Path, cues: list[Cue], translations: list[str], in
     path.write_text("\n\n".join(blocks) + "\n", encoding="utf-8-sig")
 
 
+def extract_english_vocabulary(cues: list[Cue]) -> dict[str, tuple[str, str]]:
+    """Collect unique English words and the first subtitle line where each appears."""
+    found: dict[str, tuple[str, str]] = {}
+    for cue in cues:
+        for match in ENGLISH_WORD_RE.findall(cue.text):
+            word = match.strip("'’")
+            key = word.casefold()
+            if len(re.sub(r"[^A-Za-z]", "", word)) < 3 or key in VOCAB_STOPWORDS:
+                continue
+            found.setdefault(key, (word, cue.text[:400]))
+    return found
+
+
+def vocabulary_file_path() -> Path:
+    documents = Path.home() / "Documents"
+    root = documents if documents.exists() else Path.home()
+    folder = root / "MovieWordMate"
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder / "Vocabulary.csv"
+
+
+def load_vocabulary(path: Path) -> tuple[list[dict[str, str]], set[str]]:
+    rows: list[dict[str, str]] = []
+    known: set[str] = set()
+    if path.exists():
+        try:
+            with path.open("r", encoding="utf-8-sig", newline="") as handle:
+                for row in csv.DictReader(handle):
+                    word = (row.get("English Word") or "").strip()
+                    if word:
+                        rows.append({field: row.get(field, "") or "" for field in VOCAB_FIELDS})
+                        # Empty meanings are kept eligible for re-translation.
+                        if (row.get("Sinhala Meaning") or "").strip():
+                            known.add(word.casefold())
+        except (OSError, csv.Error, UnicodeError):
+            raise ValueError("Vocabulary.csv ගොනුව කියවිය නොහැක. Excel එකෙන් වසා නැවත උත්සාහ කරන්න.")
+    return rows, known
+
+
+def save_vocabulary(path: Path, rows: list[dict[str, str]]) -> None:
+    temporary = path.with_name(path.name + ".tmp")
+    with temporary.open("w", encoding="utf-8-sig", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=VOCAB_FIELDS)
+        writer.writeheader()
+        writer.writerows(rows)
+    temporary.replace(path)
+
+
+
 class MovieWordMateApp:
     def __init__(self, root: tk.Tk):
         self.root = root
@@ -219,6 +292,7 @@ class MovieWordMateApp:
         self.subtitle_path: Path | None = None
         self.video_path: Path | None = None
         self.output_ass: Path | None = None
+        self.vocabulary_path: Path | None = None
         self.busy = False
         self.include_original_snapshot = True
         self._build_ui()
@@ -259,7 +333,10 @@ class MovieWordMateApp:
         self.include_original = tk.BooleanVar(value=True)
         ttk.Checkbutton(option_box, text="මුල් subtitle එක ඉහළින් සහ සිංහල පරිවර්තනය ඊට පහළින් පෙන්වන්න",
                         variable=self.include_original).pack(anchor="w")
-        tk.Label(option_box, text="සිංහල පේළිය කුඩා අකුරින් පෙන්වයි. මුල් භාෂාව ස්වයංක්‍රීයව හඳුනාගනී.",
+        self.collect_words = tk.BooleanVar(value=True)
+        ttk.Checkbutton(option_box, text="අලුත් English වචන සිංහල තේරුම් සමඟ Vocabulary List එකට Auto Save කරන්න",
+                        variable=self.collect_words).pack(anchor="w", pady=(6, 0))
+        tk.Label(option_box, text="එකම වචනය නැවත Save නොවේ. Excel වලින් Vocabulary.csv ගොනුව විවෘත කළ හැකියි.",
                  bg="white", fg="#62748b", font=("Nirmala UI", 9)).pack(anchor="w", pady=(5, 0))
 
         self.translate_button = ttk.Button(body, text="3. සිංහලට පරිවර්තනය කර Subtitle එක සාදන්න",
@@ -278,9 +355,11 @@ class MovieWordMateApp:
         result_buttons = tk.Frame(self.success_frame, bg="#e8f4ec")
         result_buttons.pack(fill="x", pady=(8, 0))
         ttk.Button(result_buttons, text="Output Folder එක විවෘත කරන්න", command=self.open_output_folder).pack(side="left")
-        ttk.Button(result_buttons, text="VLC සමඟ Movie එක බලන්න", command=self.play_with_vlc).pack(side="left", padx=8)
+        self.vocabulary_button = ttk.Button(result_buttons, text="Vocabulary List එක විවෘත කරන්න", command=self.open_vocabulary_list)
+        self.vocabulary_button.pack(side="left", padx=8)
+        ttk.Button(result_buttons, text="VLC සමඟ Movie එක බලන්න", command=self.play_with_vlc).pack(side="left")
 
-        note = "සටහන: මෙය subtitle file එකක් පරිවර්තනය කරයි. Movie එකේ රූපයටම පිළිස්සූ (burned-in) subtitles හෝ streaming player එකක පමණක් පෙනෙන captions OCR මඟින් කියවීම මෙම Version එකේ නැහැ. පරිවර්තනයට Internet අවශ්‍යයි."
+        note = "සටහන: English වචන තෝරාගෙන සිංහල තේරුම් සමඟ Documents\\MovieWordMate\\Vocabulary.csv ගොනුවට ස්වයංක්‍රීයව සුරකියි. Movie එකේ රූපයටම පිළිස්සූ subtitles හෝ streaming player එකක පමණක් පෙනෙන captions හඳුනාගැනීම තවම නැහැ. පරිවර්තනයට Internet අවශ්‍යයි."
         tk.Label(body, text=note, bg="#f3f6fb", fg="#718096", font=("Nirmala UI", 8),
                  justify="left", wraplength=760).pack(fill="x", pady=(14, 0))
 
@@ -315,6 +394,7 @@ class MovieWordMateApp:
         self.video_button.configure(state="disabled")
         self.success_frame.pack_forget()
         self.include_original_snapshot = bool(self.include_original.get())
+        self.collect_words_snapshot = bool(self.collect_words.get())
         self.progress.configure(value=0)
         self.status_var.set("Subtitle file එක කියවමින්…")
         worker = threading.Thread(target=self._translation_worker, daemon=True)
@@ -344,11 +424,11 @@ class MovieWordMateApp:
                 cache[text_value] = translated.strip()
                 if not translated.strip():
                     failures.append(text_value)
-                pct = int(index * 100 / max(1, total))
+                pct = int(index * (65 if self.collect_words_snapshot else 100) / max(1, total))
                 self.root.after(0, lambda p=pct, i=index, n=total: self._update_progress(
-                    p, f"පරිවර්තනය කරමින්… {i}/{n}"
+                    p, f"Subtitle පරිවර්තනය… {i}/{n}"
                 ))
-                time.sleep(0.12)
+                time.sleep(0.10)
 
             translations = [cache.get(c.text, "") for c in cues]
             original = self.subtitle_path
@@ -361,7 +441,50 @@ class MovieWordMateApp:
                 fail_path = Path(str(base) + "_translation_check.txt")
                 fail_path.write_text("\n".join(failures), encoding="utf-8-sig")
             self.output_ass = ass_path
-            self.root.after(0, lambda: self._finished(ass_path, srt_path, len(cues), len(failures)))
+
+            vocabulary_path = None
+            vocabulary_found = vocabulary_added = vocabulary_failed = 0
+            if self.collect_words_snapshot:
+                words = extract_english_vocabulary(cues)
+                vocabulary_found = len(words)
+                vocabulary_path = vocabulary_file_path()
+                rows, known_words = load_vocabulary(vocabulary_path)
+                new_words = [(key, item) for key, item in words.items() if key not in known_words]
+                word_translator = GoogleTranslator(source="en", target="si")
+                vocabulary_failed = 0
+                for index, (key, (word, example)) in enumerate(new_words, start=1):
+                    meaning = ""
+                    for attempt in range(3):
+                        try:
+                            meaning = (word_translator.translate(word) or "").strip()
+                            if meaning:
+                                break
+                        except Exception:
+                            time.sleep(0.8 * (attempt + 1))
+                    if meaning:
+                        rows.append({
+                            "English Word": word,
+                            "Sinhala Meaning": meaning,
+                            "Example Sentence": example,
+                            "Subtitle File": original.name,
+                            "Saved On": time.strftime("%Y-%m-%d %H:%M:%S"),
+                        })
+                        known_words.add(key)
+                        vocabulary_added += 1
+                    else:
+                        vocabulary_failed += 1
+                    pct = 65 + int(index * 35 / max(1, len(new_words)))
+                    self.root.after(0, lambda p=pct, i=index, n=len(new_words): self._update_progress(
+                        p, f"Vocabulary වචන පරිවර්තනය… {i}/{n}"
+                    ))
+                    time.sleep(0.10)
+                save_vocabulary(vocabulary_path, rows)
+
+            self.vocabulary_path = vocabulary_path
+            self.root.after(0, lambda: self._finished(
+                ass_path, srt_path, len(cues), len(failures),
+                vocabulary_path, vocabulary_found, vocabulary_added, vocabulary_failed
+            ))
         except Exception as exc:
             self.root.after(0, lambda message=str(exc): self._failed(message))
 
@@ -369,19 +492,37 @@ class MovieWordMateApp:
         self.progress.configure(value=value)
         self.status_var.set(message)
 
-    def _finished(self, ass_path: Path, srt_path: Path, total: int, failed: int):
+    def _finished(self, ass_path: Path, srt_path: Path, total: int, failed: int,
+                  vocabulary_path: Path | None, vocabulary_found: int,
+                  vocabulary_added: int, vocabulary_failed: int):
         self.busy = False
         self._set_buttons(True)
         self.progress.configure(value=100)
-        self.status_var.set("පරිවර්තනය අවසන්.")
+        self.status_var.set("පරිවර්තනය සහ Vocabulary Auto Save අවසන්.")
         text = (
-            f"ගොනු දෙකක් සාදා ඇත:\n{ass_path.name}\n{srt_path.name}\n"
-            f"Subtitle පේළි: {total}  |  පරිවර්තනය අසාර්ථක වූ වෙනස් පේළි: {failed}"
+            f"Bilingual subtitle files:\n{ass_path.name}\n{srt_path.name}\n"
+            f"Subtitle පේළි: {total}  |  Subtitle translation errors: {failed}"
         )
+        if vocabulary_path:
+            text += (
+                f"\nහඳුනාගත් වෙනස් English වචන: {vocabulary_found}"
+                f"  |  අලුතින් Save කළ වචන: {vocabulary_added}"
+                f"  |  Translation errors: {vocabulary_failed}"
+                f"\nVocabulary List: {vocabulary_path}"
+            )
         if failed:
-            text += "\nඅසාර්ථක පේළි සඳහා _translation_check.txt ගොනුවත් සාදා ඇත."
+            text += "\nSubtitle පරිවර්තනය අසාර්ථක වූ පේළි සඳහා _translation_check.txt ගොනුවක් ඇත."
         self.result_var.set(text)
         self.success_frame.pack(fill="x", pady=(12, 0))
+
+    def open_vocabulary_list(self):
+        if self.vocabulary_path and self.vocabulary_path.exists():
+            try:
+                os.startfile(str(self.vocabulary_path))
+            except Exception as exc:
+                messagebox.showerror(APP_NAME, f"Vocabulary List එක විවෘත කළ නොහැකි වුණා:\n{exc}")
+        else:
+            messagebox.showinfo(APP_NAME, "Vocabulary List එක තවම සාදා නැහැ. මුලින් Auto Save සමඟ පරිවර්තනය කරන්න.")
 
     def _failed(self, message: str):
         self.busy = False
