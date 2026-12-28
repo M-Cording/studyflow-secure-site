@@ -1,0 +1,5 @@
+deep-translator>=1.11,<2
+langdetect>=1.0.9,<2
+imageio-ffmpeg>=0.6,<1
+pytesseract>=0.3.13,<1
+Pillow>=11,<13
